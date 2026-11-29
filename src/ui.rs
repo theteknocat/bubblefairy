@@ -3566,16 +3566,25 @@ struct Save {
     path: String,
     name: String,
     size: i64,
-    pics: bool,
+    kind: SaveKind,
+}
+
+/// Which default download folder a save goes to.
+#[derive(Clone, Copy)]
+enum SaveKind {
+    Picture,
+    Video,
+    Audio,
+    File,
 }
 
 impl Save {
-    fn new(path: &str, name: &str, size: i64, pics: bool) -> Save {
+    fn new(path: &str, name: &str, size: i64, kind: SaveKind) -> Save {
         Save {
             path: path.into(),
             name: safe_name(name, "file"),
             size,
-            pics,
+            kind,
         }
     }
 }
@@ -3710,10 +3719,15 @@ fn save_items(u: &Rc<Ui>, items: Vec<Save>, ask: bool, done: SaveDone) {
         let st = u.st.borrow();
         if ask {
             String::new()
-        } else if first.pics {
-            st.cfg.dir_images.clone()
         } else {
-            st.cfg.dir_files.clone()
+            let c = &st.cfg;
+            let or_files = |d: &String| if d.is_empty() { &c.dir_files } else { d }.clone();
+            match first.kind {
+                SaveKind::Picture => or_files(&c.dir_images),
+                SaveKind::Video => or_files(&c.dir_videos),
+                SaveKind::Audio => or_files(&c.dir_audio),
+                SaveKind::File => c.dir_files.clone(),
+            }
         }
     };
     // a default folder that has gone (deleted, access revoked): say so and ask where instead
@@ -7284,7 +7298,7 @@ fn message_parts(
             out.len(),
             photos
                 .iter()
-                .map(|p| Save::new(p, &save_name(m, p), 0, true))
+                .map(|p| Save::new(p, &save_name(m, p), 0, SaveKind::Picture))
                 .collect(),
         ));
         out.push(photo_stack(u, &photos, bubble::Look { me, sms, tail }));
@@ -7301,7 +7315,12 @@ fn message_parts(
         };
         // a video on the Mac is a big first-frame picture like a photo; anything else (or no frame) is a card
         if !f.missing && !f.path.is_empty() {
-            saves.push((out.len(), vec![Save::new(&f.path, &f.name, f.size, false)]));
+            let kind = match f.kind {
+                FileKind::Video => SaveKind::Video,
+                FileKind::Audio => SaveKind::Audio,
+                _ => SaveKind::File,
+            };
+            saves.push((out.len(), vec![Save::new(&f.path, &f.name, f.size, kind)]));
         }
         let framed = f.kind == FileKind::Video
             && !f.missing
@@ -7326,7 +7345,10 @@ fn message_parts(
         let ours = may_be_picture.then(|| web_preview(u, &l.url)).flatten();
         match ours.as_ref().and_then(|lp| shown_picture(u, lp)) {
             Some(key) => {
-                saves.push((out.len(), vec![Save::new(key, &web_name(key), 0, true)]));
+                saves.push((
+                    out.len(),
+                    vec![Save::new(key, &web_name(key), 0, SaveKind::Picture)],
+                ));
                 out.push(image(u, key, None, look).upcast());
             }
             None => out.push(link_card(u, l, look)),
@@ -7379,7 +7401,10 @@ fn message_parts(
         let page = lp.as_ref().filter(|lp| direct_image(lp).is_none());
         out.push(match (page, picture) {
             (_, Some(key)) => {
-                saves.push((out.len(), vec![Save::new(key, &web_name(key), 0, true)]));
+                saves.push((
+                    out.len(),
+                    vec![Save::new(key, &web_name(key), 0, SaveKind::Picture)],
+                ));
                 image(u, key, None, look).upcast()
             }
             (Some(lp), None) => link_card(u, lp, look),
@@ -8171,7 +8196,7 @@ fn image(u: &Rc<Ui>, path: &str, card: Option<i32>, look: bubble::Look) -> bubbl
             let near = save_button_near(photo.upcast_ref());
             save_items(
                 &u3,
-                vec![Save::new(&path3, &name, 0, true)],
+                vec![Save::new(&path3, &name, 0, SaveKind::Picture)],
                 true,
                 Rc::new(move |ok| {
                     if let (true, Some(b)) = (ok, &near) {
@@ -10083,7 +10108,7 @@ fn settings(u: &Rc<Ui>) {
             .map(|s| s.to_string())
             .unwrap_or_else(|| path.to_string())
     };
-    let folder_row = |label: &str, value: &str, set: fn(&mut Config, String)| {
+    let folder_row = |label: &str, value: &str, empty: &str, set: fn(&mut Config, String)| {
         let l = gtk::Label::new(Some(label));
         l.set_xalign(0.0);
         l.set_width_chars(8);
@@ -10097,7 +10122,7 @@ fn settings(u: &Rc<Ui>) {
             .editable(false)
             .can_focus(false)
             .hexpand(true)
-            .placeholder_text("Ask every time")
+            .placeholder_text(empty)
             .build();
         let choose = gtk::Button::with_label("Choose…");
         let clear = gtk::Button::with_label("Clear");
@@ -10139,13 +10164,18 @@ fn settings(u: &Rc<Ui>) {
         e.connect_changed(move |_| change_setting(&u, |c| set(c, path.borrow().clone())));
         row
     };
-    let images_row = folder_row("Pictures", &cfg.dir_images, |c, v| c.dir_images = v);
-    let files_row = folder_row("Files", &cfg.dir_files, |c, v| c.dir_files = v);
+    let ask = "Ask where to save each time";
+    let files_row = folder_row("Default", &cfg.dir_files, ask, |c, v| c.dir_files = v);
+    let same = "Use default";
+    let images_row = folder_row("Pictures", &cfg.dir_images, same, |c, v| c.dir_images = v);
+    let videos_row = folder_row("Videos", &cfg.dir_videos, same, |c, v| c.dir_videos = v);
+    let audio_row = folder_row("Audio", &cfg.dir_audio, same, |c, v| c.dir_audio = v);
     let dl_help = help_label(
-        "The download button next to a picture or file saves it to the folder set here. With no folder set, it opens a save dialog every time so you choose where it goes.",
+        "The download button next to a picture or file saves it to the folder set here. Pictures, videos and audio with no folder of their own go to the default one, and with no default set, a save dialog opens every time so you choose where it goes.",
     );
-    add_row(&dl, &images_row);
-    add_row(&dl, &files_row);
+    for row in [&files_row, &images_row, &videos_row, &audio_row] {
+        add_row(&dl, row);
+    }
     let dl_frame = titled_frame("bf-download-symbolic", "Default download folders");
     dl_frame.set_child(Some(&dl));
 

@@ -45,6 +45,8 @@ fn load_config(path: &Path) -> mac::Config {
             Some(("notify_text", v)) => c.notify_text = v.trim().parse().unwrap_or(0),
             Some(("dir_images", v)) => c.dir_images = v.trim().into(),
             Some(("dir_files", v)) => c.dir_files = v.trim().into(),
+            Some(("dir_videos", v)) => c.dir_videos = v.trim().into(),
+            Some(("dir_audio", v)) => c.dir_audio = v.trim().into(),
             Some(("skip_intro", v)) => c.skip_intro = v.trim() == "1",
             Some(("autostart", v)) => c.autostart = v.trim() == "1",
             Some(("local_cache", v)) => c.local_cache = v.trim() == "1",
@@ -70,7 +72,7 @@ pub fn save_config(path: &Path, c: &mac::Config) {
     write_state(
         path,
         format!(
-            "host={}\nuser={}\nimsg={}\nmap_previews={}\nlink_previews={}\nnotify={}\nnotify_sound={}\nsound={}\nnotify_text={}\ndir_images={}\ndir_files={}\nskip_intro={}\nautostart={}\nlocal_cache={}\ntheme_light={}\ntheme_dark={}\ncolor_scheme={}\n",
+            "host={}\nuser={}\nimsg={}\nmap_previews={}\nlink_previews={}\nnotify={}\nnotify_sound={}\nsound={}\nnotify_text={}\ndir_images={}\ndir_files={}\ndir_videos={}\ndir_audio={}\nskip_intro={}\nautostart={}\nlocal_cache={}\ntheme_light={}\ntheme_dark={}\ncolor_scheme={}\n",
             c.host,
             c.user,
             c.imsg,
@@ -82,6 +84,8 @@ pub fn save_config(path: &Path, c: &mac::Config) {
             c.notify_text,
             c.dir_images,
             c.dir_files,
+            c.dir_videos,
+            c.dir_audio,
             u8::from(c.skip_intro),
             u8::from(c.autostart),
             u8::from(c.local_cache),

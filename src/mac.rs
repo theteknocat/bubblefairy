@@ -39,9 +39,12 @@ pub struct Config {
     pub sound: String,
     /// what a notification shows: 0 = sender and text, 1 = sender only, 2 = nothing
     pub notify_text: u8,
-    /// where the download buttons save pictures / other files; empty = ask every time
+    /// where the download buttons save files by default (empty = ask every time), and pictures,
+    /// videos and audio (empty = the `dir_files` folder)
     pub dir_images: String,
     pub dir_files: String,
+    pub dir_videos: String,
+    pub dir_audio: String,
     /// the setup wizard's welcome page is skipped (its "Don't show this again")
     pub skip_intro: bool,
     /// start hidden in the tray when you log in (only with `tray`)
