@@ -161,7 +161,7 @@ struct State {
     off_list: HashSet<i64>,
     textures: HashMap<String, gdk::Texture>,
     /// Mac path -> where to put the copy once it has arrived (a download button was pressed)
-    save_to: HashMap<String, Vec<(PathBuf, SaveDone)>>,
+    save_to: HashMap<String, Vec<(PathBuf, Option<String>, SaveDone)>>,
     /// message search: the hits (newest first) per chat for the words typed in the sidebar search
     find_hits: HashMap<i64, Vec<Value>>,
     /// how many messages match in each chat (the sidebar's "N matches")
@@ -2453,17 +2453,13 @@ fn on_event(u: &Rc<Ui>, e: Event) {
             }
         }
         Event::Downloaded { path, dest, err } => {
-            let chip =
-                u.st.borrow_mut()
-                    .downloading
-                    .remove(&path)
-                    .and_then(|w| w.upgrade());
-            if let Some(c) = chip {
+            // one download per Mac file (`download_busy`), so everything waiting on it is served here
+            let clicked = u.st.borrow_mut().downloading.remove(&path);
+            if let Some(c) = clicked.as_ref().and_then(|w| w.upgrade()) {
                 c.set_opacity(1.0);
                 c.set_tooltip_text(Some("Copy from the Mac and open"));
             }
             let gif = u.st.borrow_mut().gif_wait.remove(&path);
-            let gif_only = gif.is_some();
             if let Some(waiting) = gif {
                 if err.is_none() && whole_gif(&dest) {
                     for b in waiting.iter().filter_map(|w| w.upgrade()) {
@@ -2475,30 +2471,25 @@ fn on_event(u: &Rc<Ui>, e: Event) {
                 }
             }
             let targets = u.st.borrow_mut().save_to.remove(&path);
-            if let Some(targets) = targets {
+            let saving = targets.is_some();
+            for (t, name, done) in targets.into_iter().flatten() {
                 match err {
-                    Some(e) => {
-                        show_toast(u, &format!("Couldn't copy the file from the Mac: {e}"));
-                        for (_, done) in targets {
-                            done(false);
-                        }
-                    }
-                    None => {
-                        for (t, done) in targets {
-                            copy_to(u, dest.clone(), t, done);
-                        }
-                    }
+                    Some(_) => done(false),
+                    None => copy_to(u, dest.clone(), t, name, done),
                 }
-            } else if u.st.borrow_mut().video_wait.remove(&path) {
-                match err {
-                    Some(e) => u.viewer.video_failed(&path, &e),
-                    None => u.viewer.video_ready(&path, dest),
+            }
+            if u.st.borrow_mut().video_wait.remove(&path) {
+                match &err {
+                    Some(e) => u.viewer.video_failed(&path, e),
+                    None => u.viewer.video_ready(&path, dest.clone()),
                 }
-            } else if !gif_only {
-                match err {
-                    Some(e) => show_toast(u, &format!("Couldn't copy the file from the Mac: {e}")),
-                    None => open_file(u, &dest),
+            }
+            match &err {
+                Some(e) if saving || clicked.is_some() => {
+                    show_toast(u, &format!("Couldn't copy the file from the Mac: {e}"))
                 }
+                None if clicked.is_some() => open_file(u, &dest),
+                _ => {}
             }
         }
         Event::DownloadProgress { path, got, total } => u.viewer.video_progress(&path, got, total),
@@ -3746,12 +3737,8 @@ fn save_items(u: &Rc<Ui>, items: Vec<Save>, ask: bool, done: SaveDone) {
     };
     if !dir.is_empty() {
         for it in &items {
-            queue_save(
-                u,
-                it,
-                unique(std::path::Path::new(&dir), &it.name),
-                done.clone(),
-            );
+            let target = unique(std::path::Path::new(&dir), &it.name);
+            queue_save(u, it, target, Some(it.name.clone()), done.clone());
         }
         return;
     }
@@ -3763,7 +3750,7 @@ fn save_items(u: &Rc<Ui>, items: Vec<Save>, ask: bool, done: SaveDone) {
         let one = one.clone();
         d.save(Some(&u.win), gio::Cancellable::NONE, move |r| {
             if let Some(p) = r.ok().and_then(|f| f.path()) {
-                queue_save(&u2, &one, p, done);
+                queue_save(&u2, &one, p, None, done); // the dialog already asked about replacing
             }
         });
     } else {
@@ -3771,15 +3758,17 @@ fn save_items(u: &Rc<Ui>, items: Vec<Save>, ask: bool, done: SaveDone) {
         d.select_folder(Some(&u.win), gio::Cancellable::NONE, move |r| {
             if let Some(dir) = r.ok().and_then(|f| f.path()) {
                 for it in &items {
-                    queue_save(&u2, it, unique(&dir, &it.name), done.clone());
+                    let target = unique(&dir, &it.name);
+                    queue_save(&u2, it, target, Some(it.name.clone()), done.clone());
                 }
             }
         });
     }
 }
 
-/// Put the Mac's file at `target`: from our copy if there is one, else fetch it first.
-fn queue_save(u: &Rc<Ui>, it: &Save, target: PathBuf, done: SaveDone) {
+/// Put the Mac's file at `target`: from our copy if there is one, else fetch it first. With
+/// `free_name` (a name picked by `unique`), a target taken meanwhile is never overwritten.
+fn queue_save(u: &Rc<Ui>, it: &Save, target: PathBuf, free_name: Option<String>, done: SaveDone) {
     // a picture off the web is already here, in the image cache
     let src = if it.path.starts_with("web:") {
         cache_path(u, &it.path, false)
@@ -3787,15 +3776,16 @@ fn queue_save(u: &Rc<Ui>, it: &Save, target: PathBuf, done: SaveDone) {
         file_dest(u, &it.path, &it.name)
     };
     if src.exists() || it.path.starts_with("web:") {
-        copy_to(u, src, target, done);
+        copy_to(u, src, target, free_name, done);
     } else {
         let copying = {
             let mut st = u.st.borrow_mut();
+            let busy = download_busy(&st, &it.path);
             st.save_to
                 .entry(it.path.clone())
                 .or_default()
-                .push((target, done));
-            st.gif_wait.contains_key(&it.path) // already on its way for the chat
+                .push((target, free_name, done));
+            busy
         };
         if !copying {
             u.send(Cmd::Download {
@@ -3807,15 +3797,11 @@ fn queue_save(u: &Rc<Ui>, it: &Save, target: PathBuf, done: SaveDone) {
     }
 }
 
-fn copy_to(u: &Rc<Ui>, src: PathBuf, target: PathBuf, done: SaveDone) {
+fn copy_to(u: &Rc<Ui>, src: PathBuf, target: PathBuf, free_name: Option<String>, done: SaveDone) {
     let u = u.clone();
     glib::spawn_future_local(async move {
-        let (copy, _) = gio::File::for_path(&src).copy_future(
-            &gio::File::for_path(&target),
-            gio::FileCopyFlags::OVERWRITE,
-            glib::Priority::DEFAULT,
-        );
-        match copy.await {
+        let (target, result) = copy_file(&src, target, free_name.as_deref()).await;
+        match result {
             Ok(()) => done(true),
             Err(e) => {
                 let name = target
@@ -3827,6 +3813,35 @@ fn copy_to(u: &Rc<Ui>, src: PathBuf, target: PathBuf, done: SaveDone) {
             }
         }
     });
+}
+
+/// Copy `src` to `target`. With `free_name`, an existing target is never replaced: the next free
+/// name (`unique`) is tried instead. Returns where it went (or was last tried).
+async fn copy_file(
+    src: &std::path::Path,
+    mut target: PathBuf,
+    free_name: Option<&str>,
+) -> (PathBuf, Result<(), glib::Error>) {
+    let flags = match free_name {
+        Some(_) => gio::FileCopyFlags::NONE, // created exclusively, so a name taken since `unique` fails
+        None => gio::FileCopyFlags::OVERWRITE,
+    };
+    for _ in 0..20 {
+        let (copy, _) = gio::File::for_path(src).copy_future(
+            &gio::File::for_path(&target),
+            flags,
+            glib::Priority::DEFAULT,
+        );
+        let r = copy.await;
+        match (&r, free_name, target.parent()) {
+            (Err(e), Some(name), Some(dir)) if e.matches(gio::IOErrorEnum::Exists) => {
+                target = unique(dir, name);
+            }
+            _ => return (target, r),
+        }
+    }
+    let gave_up = glib::Error::new(gio::IOErrorEnum::Exists, "no free name");
+    (target, Err(gave_up))
 }
 
 /// Reactions (tapbacks) on a message: a small pill of the distinct emoji, with a count when there are more
@@ -8218,7 +8233,7 @@ fn queue_gif(u: &Ui, path: &str, dest: PathBuf, bubble: Option<&bubble::Bubble>)
     }
     let send = {
         let mut st = u.st.borrow_mut();
-        let busy = st.save_to.contains_key(path) || st.gif_wait.contains_key(path);
+        let busy = download_busy(&st, path);
         let waiting = st.gif_wait.entry(path.to_string()).or_default();
         waiting.extend(bubble.map(|b| b.downgrade()));
         !busy
@@ -9651,12 +9666,20 @@ fn fetch_video(u: &Rc<Ui>, path: &str) {
         && std::fs::metadata(&dest).is_ok_and(|m| size <= 0 || m.len() as i64 >= size * 98 / 100)
     {
         u.viewer.video_ready(path, dest);
-    } else if u.st.borrow_mut().video_wait.insert(path.to_string()) {
-        u.send(Cmd::Download {
-            path: path.to_string(),
-            dest,
-            size,
-        });
+    } else {
+        let send = {
+            let mut st = u.st.borrow_mut();
+            let busy = download_busy(&st, path);
+            st.video_wait.insert(path.to_string());
+            !busy
+        };
+        if send {
+            u.send(Cmd::Download {
+                path: path.to_string(),
+                dest,
+                size,
+            });
+        }
     }
 }
 
@@ -9671,14 +9694,28 @@ fn start_download(u: &Rc<Ui>, it: &MediaItem, chip: &gtk::Widget) {
     }
     chip.set_opacity(0.5);
     chip.set_tooltip_text(Some("Copying from the Mac…"));
-    u.st.borrow_mut()
-        .downloading
-        .insert(it.path.clone(), chip.downgrade());
-    u.send(Cmd::Download {
-        path: it.path.clone(),
-        dest,
-        size: it.size,
-    });
+    let busy = {
+        let mut st = u.st.borrow_mut();
+        let busy = download_busy(&st, &it.path);
+        st.downloading.insert(it.path.clone(), chip.downgrade());
+        busy
+    };
+    if !busy {
+        u.send(Cmd::Download {
+            path: it.path.clone(),
+            dest,
+            size: it.size,
+        });
+    }
+}
+
+/// Is a copy of this Mac file already on its way? Two at once would share one `.part` file and
+/// could leave a corrupt copy, so later askers wait for `Event::Downloaded` instead.
+fn download_busy(st: &State, path: &str) -> bool {
+    st.downloading.contains_key(path)
+        || st.video_wait.contains(path)
+        || st.gif_wait.contains_key(path)
+        || st.save_to.contains_key(path)
 }
 
 /// A link as a square tile like the photos: Messages' preview picture cropped to fit (or a link glyph
@@ -12187,6 +12224,27 @@ fn schedule_midnight(u: &Rc<Ui>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn copy_file_never_overwrites_a_free_name_target() {
+        let d = std::env::temp_dir().join(format!("bf-copy-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let src = d.join("src");
+        std::fs::write(&src, b"new").unwrap();
+        // the name `unique` picked was taken before the copy ran (another save, another program)
+        std::fs::write(d.join("photo.jpg"), b"old").unwrap();
+        let ctx = glib::MainContext::new();
+        let (to, r) = ctx.block_on(copy_file(&src, d.join("photo.jpg"), Some("photo.jpg")));
+        assert!(r.is_ok());
+        assert_eq!(to, d.join("photo (2).jpg"));
+        assert_eq!(std::fs::read(d.join("photo.jpg")).unwrap(), b"old");
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        // a target chosen in the save dialog is replaced
+        let (to, r) = ctx.block_on(copy_file(&src, d.join("photo.jpg"), None));
+        assert!(r.is_ok() && to == d.join("photo.jpg"));
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     use super::*;
 
     #[test]
