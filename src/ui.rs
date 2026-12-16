@@ -149,7 +149,7 @@ struct State {
     names: HashMap<String, String>,
     hist: HashMap<i64, Vec<Value>>,
     preview: HashMap<i64, Value>,
-    preview_asked: HashSet<i64>,
+    preview_asked: HashMap<i64, String>, // chat -> its date when the preview was asked for
     sel: Option<i64>,
     /// the chat opened by clicking a search result (it follows later searches; the chat that was open before a search
     /// stays as it was until another is clicked)
@@ -2037,7 +2037,7 @@ fn on_event(u: &Rc<Ui>, e: Event) {
         Event::Chats(chats) => {
             set_issue(u, "chats", None);
             let groups;
-            let ask: Vec<i64> = {
+            let ask: Vec<(i64, String)> = {
                 let mut st = u.st.borrow_mut();
                 for c in &chats {
                     if c["is_group"].as_bool() != Some(true)
@@ -2055,16 +2055,24 @@ fn on_event(u: &Rc<Ui>, e: Event) {
                 st.more_loading = false;
                 fill_names(&mut st);
                 let st = &mut *st;
-                let ids: Vec<i64> = st.chats.iter().filter_map(|c| c["id"].as_i64()).collect();
-                let ask: Vec<i64> = ids
-                    .into_iter()
-                    .filter(|id| !st.preview.contains_key(id) && !st.hist.contains_key(id))
+                let ask: Vec<(i64, String)> = st
+                    .chats
+                    .iter()
+                    .filter_map(|c| {
+                        let id = c["id"].as_i64()?;
+                        let date = c["last_message_at"].as_str().unwrap_or_default();
+                        let wanted = match st.preview.get(&id) {
+                            None => !st.hist.contains_key(&id),
+                            Some(m) => preview_is_stale(m, date, st.preview_asked.get(&id)),
+                        };
+                        wanted.then(|| (id, date.to_string()))
+                    })
                     .take(150)
                     .collect();
-                st.preview_asked.extend(ask.iter().copied());
+                st.preview_asked.extend(ask.iter().cloned());
                 ask
             };
-            for id in ask {
+            for (id, _) in ask {
                 u.send(Cmd::Preview(id));
             }
             after_merge(u, groups);
@@ -4642,6 +4650,15 @@ fn start_chat(chats: &[Value], last: &str) -> Option<i64> {
         .find(|c| keys_of(c).iter().any(|k| k == last))
         .or(chats.first())
         .and_then(|c| c["id"].as_i64())
+}
+
+/// The chat has a newer date than the preview we hold (one saved by an earlier run, or a message missed while
+/// disconnected). Asked once per date: a tapback moves the date but not the preview.
+fn preview_is_stale(preview: &Value, chat_date: &str, asked: Option<&String>) -> bool {
+    preview["created_at"]
+        .as_str()
+        .is_some_and(|p| p < chat_date)
+        && asked.is_none_or(|a| a != chat_date)
 }
 
 fn insert_chat(chats: &mut Vec<Value>, chat: Value) {
@@ -12254,6 +12271,15 @@ fn schedule_midnight(u: &Rc<Ui>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_preview_older_than_its_chat_is_asked_for_once() {
+        let m = serde_json::json!({"created_at": "2026-12-06T18:31:52.424Z"});
+        let newer = "2026-12-15T17:20:55.000Z".to_string();
+        assert!(preview_is_stale(&m, &newer, None));
+        assert!(!preview_is_stale(&m, &newer, Some(&newer)));
+        assert!(!preview_is_stale(&m, "2026-12-06T18:31:52.000Z", None));
+    }
+
     #[test]
     fn copy_file_never_overwrites_a_free_name_target() {
         let d = std::env::temp_dir().join(format!("bf-copy-test-{}", std::process::id()));
